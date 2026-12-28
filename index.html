@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Переводчик видео</title>
+<style>
+:root{color-scheme:light;--bg:#eef1f6;--card:#fff;--ink:#14213d;--mute:#5b6782;--line:#cdd4e3;--acc:#ffd23f}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#10162a;--card:#1a2340;--ink:#eef1f8;--mute:#a3aecb;--line:#34406a}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+main{max-width:640px;margin:auto;padding:20px 16px}
+h1{margin:0 0 16px;font-size:28px}
+label{display:block;margin:12px 0 4px;color:var(--mute)}
+input,select,button{font:inherit;width:100%;padding:11px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--ink)}
+button{margin-top:14px;background:var(--acc);color:#14213d;border:0;font-weight:700;cursor:pointer}
+button:disabled{opacity:.5}
+video{width:100%;margin-top:14px;border-radius:8px;background:#000}
+video::cue{background:#000c;color:#ffd23f}
+.row{padding:10px 0;border-bottom:1px solid var(--line);cursor:pointer}
+.row small{color:var(--mute);display:block}
+[hidden]{display:none}
+</style>
+</head>
+<body>
+<main>
+<h1>Переводчик видео</h1>
+<label for="key">Ключ Gemini API (бесплатно на aistudio.google.com)</label>
+<input id="key" type="password" autocomplete="off">
+<label for="file">Видео</label>
+<input id="file" type="file" accept="video/*">
+<label for="lang">Перевести на</label>
+<select id="lang">
+<option value="Russian">Русский</option><option value="English">Английский</option>
+<option value="Uzbek">Узбекский</option><option value="Tajik">Таджикский</option>
+<option value="Kazakh">Казахский</option><option value="Turkish">Турецкий</option>
+<option value="German">Немецкий</option><option value="Arabic">Арабский</option>
+</select>
+<label for="model">Модель</label>
+<input id="model" value="gemini-3.8-flash">
+<button id="go">Перевести видео</button>
+<p id="status" role="status"></p>
+<video id="video" controls playsinline hidden></video>
+<button id="save" hidden>Скачать субтитры (.srt)</button>
+<div id="list"></div>
+</main>
+<script>
+const $=id=>document.getElementById(id), API='https://generativelanguage.googleapis.com';
+let subs=[];
+try{$('key').value=localStorage.getItem('gkey')||''}catch(e){}
+$('file').onchange=()=>{
+  const f=$('file').files[0]; if(!f)return;
+  $('video').src=URL.createObjectURL(f); $('video').hidden=false;
+  $('list').textContent=''; $('save').hidden=true;
+  for(const t of $('video').textTracks) t.mode='disabled';
+};
+const say=t=>$('status').textContent=t;
+async function check(r){
+  if(!r.ok){const j=await r.json().catch(()=>({}));throw new Error(j.error?.message||'ошибка '+r.status)}
+  return r;
+}
+async function upload(f,key){
+  const type=f.type||'video/mp4';
+  const start=await check(await fetch(API+'/upload/v1beta/files',{method:'POST',headers:{
+    'x-goog-api-key':key,'X-Goog-Upload-Protocol':'resumable','X-Goog-Upload-Command':'start',
+    'X-Goog-Upload-Header-Content-Length':f.size,'X-Goog-Upload-Header-Content-Type':type,
+    'Content-Type':'application/json'},body:JSON.stringify({file:{display_name:'video'}})}));
+  const url=start.headers.get('x-goog-upload-url');
+  let {file}=await (await check(await fetch(url,{method:'POST',headers:{
+    'X-Goog-Upload-Offset':'0','X-Goog-Upload-Command':'upload, finalize'},body:f}))).json();
+  while(file.state==='PROCESSING'){
+    say('Видео обрабатывается…');
+    await new Promise(r=>setTimeout(r,4000));
+    file=await (await check(await fetch(API+'/v1beta/'+file.name,{headers:{'x-goog-api-key':key}}))).json();
+  }
+  if(file.state!=='ACTIVE')throw new Error('не удалось обработать это видео');
+  return file;
+}
+const stamp=(s,sep)=>new Date(Math.round(s*1000)).toISOString().slice(11,23).replace('.',sep);
+// Модель может вернуть время числом или как мм:сс
+const sec=v=>String(v).split(':').reduce((a,x)=>a*60+Number(x),0);
+
+$('go').onclick=async()=>{
+  const key=$('key').value.trim(), f=$('file').files[0];
+  if(!key||!f)return say('Вставьте ключ и выберите видео.');
+  try{localStorage.setItem('gkey',key)}catch(e){}
+  $('go').disabled=true;
+  try{
+    say('Загружаю видео…');
+    const file=await upload(f,key);
+    say('Перевожу… это может занять несколько минут.');
+    const prompt=`Transcribe all speech in this video and translate it into ${$('lang').value}. Return a JSON array of short subtitle segments: {"start": seconds, "end": seconds, "original": speech in its own language, "text": translation}. Do not invent speech; return [] if there is none.`;
+    const r=await check(await fetch(`${API}/v1beta/models/${$('model').value.trim()}:generateContent`,{
+      method:'POST',headers:{'x-goog-api-key':key,'Content-Type':'application/json'},
+      body:JSON.stringify({contents:[{parts:[{file_data:{mime_type:file.mimeType,file_uri:file.uri}},{text:prompt}]}],
+        generationConfig:{responseMimeType:'application/json'}})}));
+    const c=(await r.json()).candidates?.[0];
+    if(c?.finishReason==='MAX_TOKENS')throw new Error('видео слишком длинное, разрежьте на части по 10 минут');
+    const out=c?.content?.parts?.map(p=>p.thought?'':p.text||'').join('');
+    if(!out)throw new Error('модель не вернула перевод');
+    subs=JSON.parse(out).map(s=>({...s,start:sec(s.start),end:sec(s.end)}));
+    show();
+    say(subs.length?'Готово. Нажмите на строку, чтобы перейти к этому месту.':'Речь в видео не найдена.');
+  }catch(e){say('Не получилось: '+e.message)}
+  $('go').disabled=false;
+};
+let track;
+function show(){
+  const v=$('video');
+  track=track||v.addTextTrack('subtitles','Перевод');
+  track.mode='hidden';
+  while(track.cues&&track.cues.length)track.removeCue(track.cues[0]);
+  $('list').textContent='';
+  for(const s of subs){
+    track.addCue(new VTTCue(s.start,s.end,s.text));
+    const row=document.createElement('div'); row.className='row';
+    for(const [tag,t] of [['small',stamp(s.start,'.').slice(3,8)],['small',s.original],['div',s.text]]){
+      const el=document.createElement(tag); el.dir='auto'; el.textContent=t; row.append(el);
+    }
+    row.onclick=()=>{v.currentTime=s.start;v.play()};
+    $('list').append(row);
+  }
+  track.mode='showing';
+  $('save').hidden=!subs.length;
+}
+$('save').onclick=()=>{
+  const srt=subs.map((s,i)=>`${i+1}\n${stamp(s.start,',')} --> ${stamp(s.end,',')}\n${s.text}\n`).join('\n');
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([srt],{type:'text/plain'}));
+  a.download='subtitles.srt'; a.click();
+};
+</script>
+</body>
+</html>
